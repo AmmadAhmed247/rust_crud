@@ -4,14 +4,44 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
+use axum_extra::extract::cookie::{Cookie, CookieJar};
+use bcrypt::{hash, verify, DEFAULT_COST};
+use jsonwebtoken::{encode, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, postgres::PgPoolOptions, prelude::FromRow};
+use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+const JWT_SECRET: &[u8] = b"change_this_to_an_env_var_secret";
 
-#[derive(Deserialize)]
-struct UserPayload {
-    name: String,
-    email: String,
+#[tokio::main]
+async fn main() {
+    let db = String::from("postgres://postgres:@localhost:5432/rust_crud");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&db)
+        .await
+        .expect("failed to create pool");
+    sqlx::query("drop table if exists _sqlx_migrations")
+    .execute(&pool)
+    .await
+    .ok();
+    sqlx::migrate!().run(&pool).await.expect("failed to migrate");
+
+    let app = Router::new()
+        .route("/", get(root))
+        .route("/users", post(create_user).get(list_users))
+        .route("/users/{id}", get(get_user).put(update_user).delete(delete_user))
+        .route("/signup", post(signup))
+        .route("/login", post(login))
+        .with_state(pool);
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await.unwrap();
+    println!("Server is running");
+    axum::serve(listener, app).await.unwrap();
+}
+
+async fn root() -> &'static str {
+    "Welcome broo!"
 }
 
 #[derive(Serialize, FromRow)]
@@ -21,81 +51,83 @@ struct User {
     email: String,
 }
 
-#[tokio::main]
-async fn main() {
-   let db = String::from("postgres://postgres:2026istheyear@localhost:5432/rust_crud");
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db)         
-        .await
-        .expect("Failed to create pool");
-
-    sqlx::migrate!().run(&pool).await.expect("Migration failed");
-
-    let app = Router::new()
-        .route("/", get(root))
-        .route("/users", post(create_user).get(list_users))
-        .route("/users/{id}", get(get_user).put(update_user).delete(delete_user))  
-        .with_state(pool);
-
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await.unwrap();
-    println!("Server running on port 8000");
-    axum::serve(listener, app).await.unwrap();
+#[derive(Serialize, Deserialize)]
+struct UserPayload {
+    name: String,
+    email: String,
 }
 
-async fn root() -> &'static str {
-    "Welcome to the user management API!"
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    sub: i32,
+    exp: usize,
 }
 
 async fn list_users(State(pool): State<PgPool>) -> Result<Json<Vec<User>>, StatusCode> {
-    sqlx::query_as::<_, User>("SELECT * FROM users")
+    sqlx::query_as::<_, User>("select id, name, email from users")
         .fetch_all(&pool)
         .await
         .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|e| {
+            eprintln!("Db error:{:?}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    )
 }
 
 async fn create_user(
     State(pool): State<PgPool>,
     Json(payload): Json<UserPayload>,
 ) -> Result<(StatusCode, Json<User>), StatusCode> {
-    sqlx::query_as::<_, User>(
-        "INSERT INTO users (name, email) VALUES ($1, $2) RETURNING *",
+    let user = sqlx::query_as::<_, User>(
+        "insert into users (name, email) values ($1, $2) returning id, name, email",
     )
     .bind(payload.name)
     .bind(payload.email)
     .fetch_one(&pool)
-    .await
-    .map(|u| (StatusCode::CREATED, Json(u)))
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    .await;
+
+    match user {
+        Ok(u) => Ok((StatusCode::CREATED, Json(u))),
+        Err(e) => {
+            eprintln!("database error:{}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
-async fn get_user(
-    State(pool): State<PgPool>,
-    Path(id): Path<i32>,
-) -> Result<Json<User>, StatusCode> {
-    sqlx::query_as::<_, User>("SELECT * FROM users WHERE id=$1")
+async fn get_user(State(pool): State<PgPool>, Path(id): Path<i32>) -> Result<Json<User>, StatusCode> {
+    let user = sqlx::query_as::<_, User>("select id, name, email from users where id=$1")
         .bind(id)
         .fetch_one(&pool)
-        .await
-        .map(Json)
-        .map_err(|_| StatusCode::NOT_FOUND)
+        .await;
+    match user {
+        Ok(u) => Ok(Json(u)),
+        Err(e) => {
+            eprintln!("Database error:{}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 async fn delete_user(
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
-) -> Result<StatusCode, StatusCode> {
-    let result = sqlx::query("DELETE FROM users WHERE id=$1")  // ✅ fixed SQL
-        .bind(id)
-        .execute(&pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+) -> Result<(StatusCode, Json<User>), StatusCode> {
+    let user = sqlx::query_as::<_, User>(
+        "delete from users where id=$1 returning id, name, email",
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await;
 
-    if result.rows_affected() == 0 {
-        Err(StatusCode::NOT_FOUND)
-    } else {
-        Ok(StatusCode::NO_CONTENT)
+    match user {
+        Ok(Some(u)) => Ok((StatusCode::OK, Json(u))),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(e) => {
+            eprintln!("Database error:{}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
     }
 }
 
@@ -104,14 +136,114 @@ async fn update_user(
     Path(id): Path<i32>,
     Json(payload): Json<UserPayload>,
 ) -> Result<Json<User>, StatusCode> {
-    sqlx::query_as::<_, User>(
-        "UPDATE users SET name=$1, email=$2 WHERE id=$3 RETURNING *",  
+    let user = sqlx::query_as::<_, User>(
+        "update users set name=$1, email=$2 where id=$3 returning id, name, email",
     )
     .bind(payload.name)
     .bind(payload.email)
     .bind(id)
     .fetch_one(&pool)
+    .await;
+
+    match user {
+        Ok(u) => Ok(Json(u)),
+        Err(e) => {
+            eprintln!("Database error :{}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+//  AUTH 
+
+#[derive(Deserialize)]
+struct SignupPayload {
+    name: String,
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LoginPayload {
+    email: String,
+    password: String,
+}
+
+#[derive(FromRow)]
+struct UserWithPassword {
+    id: i32,
+    name: String,
+    email: String,
+    password_hash: String,
+}
+
+async fn signup(
+    State(pool): State<PgPool>,
+    Json(payload): Json<SignupPayload>,
+) -> Result<(StatusCode, Json<User>), StatusCode> {
+    let hashed = hash(payload.password, DEFAULT_COST).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let user = sqlx::query_as::<_, User>(
+        "insert into users (name, email, password_hash) values ($1, $2, $3) returning id, name, email",
+    )
+    .bind(payload.name)
+    .bind(payload.email)
+    .bind(hashed)
+    .fetch_one(&pool)
+    .await;
+
+    match user {
+        Ok(u) => Ok((StatusCode::CREATED, Json(u))),
+        Err(e) => {
+            eprintln!("signup error:{}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+async fn login(
+    State(pool): State<PgPool>,
+    jar: CookieJar,
+    Json(payload): Json<LoginPayload>,
+) -> Result<(CookieJar, Json<User>), StatusCode> {
+    let user = sqlx::query_as::<_, UserWithPassword>(
+        "select id, name, email, password_hash from users where email=$1",
+    )
+    .bind(&payload.email)
+    .fetch_optional(&pool)
     .await
-    .map(Json)
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    let valid = verify(&payload.password, &user.password_hash).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !valid {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as usize
+        + 60 * 60 * 24 * 7; // 7 days
+
+    let claims = Claims { sub: user.id, exp };
+    let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(JWT_SECRET))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let cookie = Cookie::build(("token", token))
+        .http_only(true)
+        .path("/")
+        .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .build();
+
+    let jar = jar.add(cookie);
+
+    Ok((
+        jar,
+        Json(User {
+            id: user.id,
+            name: user.name,
+            email: user.email,
+        }),
+    ))
 }

@@ -1,12 +1,9 @@
 use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
-    routing::{get, post},
+    Json, Router, extract::{Path, Request, State}, http::{StatusCode, request}, middleware::{self, Next}, response::Response, routing::{get, post},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar};
 use bcrypt::{hash, verify, DEFAULT_COST};
-use jsonwebtoken::{encode, EncodingKey, Header};
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +12,7 @@ const JWT_SECRET: &[u8] = b"change_this_to_an_env_var_secret";
 
 #[tokio::main]
 async fn main() {
-    let db = String::from("postgres://postgres:@localhost:5432/rust_crud");
+    let db = String::from("postgres://postgres:2026istheyear@localhost:5432/rust_crud");
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&db)
@@ -27,13 +24,23 @@ async fn main() {
     .ok();
     sqlx::migrate!().run(&pool).await.expect("failed to migrate");
 
-    let app = Router::new()
-        .route("/", get(root))
-        .route("/users", post(create_user).get(list_users))
-        .route("/users/{id}", get(get_user).put(update_user).delete(delete_user))
-        .route("/signup", post(signup))
-        .route("/login", post(login))
-        .with_state(pool);
+    let public_route=Router::new()
+    .route("/", get(root))
+    .route("/login", post(login))
+    .route("/signup",post(signup));
+
+
+
+    let protected_routes=Router::new()
+    .route("/users", post(create_user).get(list_users))
+    .route("/users/{id}",get(get_user).put(update_user).delete(delete_user))
+    .route_layer(middleware::from_fn(auth_middleware));
+
+
+    let app=Router::new()
+    .merge(public_route)
+    .merge(protected_routes)
+    .with_state(pool);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await.unwrap();
     println!("Server is running");
@@ -247,3 +254,18 @@ async fn login(
         }),
     ))
 }
+
+async fn auth_middleware(jar: CookieJar , request:Request , next:Next)->Result<Response ,  StatusCode>{
+    let cookie=jar.get("token").ok_or(StatusCode::UNAUTHORIZED)?;
+    let token_str=cookie.value();
+
+    let _token_data=decode::<Claims>(
+        token_str,
+        &DecodingKey::from_secret(JWT_SECRET),
+        &Validation::default()
+    ).map_err(|_|  StatusCode::UNAUTHORIZED)?;
+    println!("----middle ware----");
+    Ok(next.run(request).await)
+
+}
+
